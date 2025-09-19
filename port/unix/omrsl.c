@@ -130,6 +130,31 @@ omrsl_close_shared_library(struct OMRPortLibrary *portLibrary, uintptr_t descrip
 	return result;
 }
 
+static BOOLEAN
+has_platform_ext_or_version(const char *base /* 文件名，不含路径 */)
+{
+	const char *ext = strstr(base, PLATFORM_DLL_EXTENSION); /* 如 ".so" */
+	if (NULL == ext) {
+		return FALSE;
+	}
+	const char *tail = ext + strlen(PLATFORM_DLL_EXTENSION);
+	if (*tail == '\0') {
+		/* 精确以 ".so" 结尾 */
+		return TRUE;
+	}
+	if (*tail != '.') {
+		/* ".so" 后面不是 '.'，说明后续是别的内容，视为未携带标准扩展 */
+		return FALSE;
+	}
+	/* 形如 ".so.<digits>(.<digits>)*" 的版本尾缀 */
+	for (const char *p = tail + 1; *p; ++p) {
+		if (*p != '.' && (*p < '0' || *p > '9')) {
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
 uintptr_t
 omrsl_open_shared_library(struct OMRPortLibrary *portLibrary, char *name, uintptr_t *descriptor, uintptr_t flags)
 {
@@ -146,19 +171,58 @@ omrsl_open_shared_library(struct OMRPortLibrary *portLibrary, char *name, uintpt
 	Trc_PRT_sl_open_shared_library_Entry(name, flags);
 
 	/* No need to name mangle if a handle to the executable is requested for. */
+	/* No need to name mangle if a handle to the executable is requested for. */
 	if (!openExec && decorate) {
 		char *p = strrchr(name, '/');
-		if (NULL != p) {
-			/* the names specifies a path */
-			pathLength = portLibrary->str_printf(portLibrary, mangledName, (MAX_STRING_LENGTH + 1), "%.*slib%s" PLATFORM_DLL_EXTENSION, (uintptr_t)p + 1 - (uintptr_t)name, name, p + 1);
+		const char *base = (NULL != p) ? (p + 1) : name;
+		BOOLEAN baseHasLibPrefix = (0 == strncmp(base, "lib", 3)) ? TRUE : FALSE;
+		BOOLEAN baseHasExtOrVer  = has_platform_ext_or_version(base);
+
+		/* ===== 修改点：若已带 ".so" 或 ".so.<ver>"，不要再追加扩展名 ===== */
+		if (baseHasExtOrVer) {
+			if (baseHasLibPrefix) {
+				/* 形如 "libssl.so" 或 "libssl.so.3.2.2"：已完全装饰，直接使用 */
+				openName = name;
+			} else {
+				/* 形如 "ssl.so" 或 "ssl.so.3.2"：仅补 "lib" 前缀，保留尾缀，不再加 ".so" */
+				if (NULL != p) {
+					pathLength = portLibrary->str_printf(
+						portLibrary, mangledName, (MAX_STRING_LENGTH + 1),
+						"%.*slib%s", (uintptr_t)p + 1 - (uintptr_t)name, name, base
+					);
+				} else {
+					pathLength = portLibrary->str_printf(
+						portLibrary, mangledName, (MAX_STRING_LENGTH + 1),
+						"lib%s", base
+					);
+				}
+				if (pathLength >= MAX_STRING_LENGTH) {
+					Trc_PRT_sl_open_shared_library_Exit2(OMRPORT_SL_UNSUPPORTED);
+					return OMRPORT_SL_UNSUPPORTED;
+				}
+				openName = mangledName;
+			}
 		} else {
-			pathLength = portLibrary->str_printf(portLibrary, mangledName, (MAX_STRING_LENGTH + 1), "lib%s" PLATFORM_DLL_EXTENSION, name);
+			/* 原有逻辑：基名不含扩展名时才追加 ".so" 并按需加 "lib" 前缀 */
+			if (NULL != p) {
+				/* the name specifies a path */
+				pathLength = portLibrary->str_printf(
+					portLibrary, mangledName, (MAX_STRING_LENGTH + 1),
+					"%.*slib%s" PLATFORM_DLL_EXTENSION,
+					(uintptr_t)p + 1 - (uintptr_t)name, name, p + 1
+				);
+			} else {
+				pathLength = portLibrary->str_printf(
+					portLibrary, mangledName, (MAX_STRING_LENGTH + 1),
+					"lib%s" PLATFORM_DLL_EXTENSION, name
+				);
+			}
+			if (pathLength >= MAX_STRING_LENGTH) {
+				Trc_PRT_sl_open_shared_library_Exit2(OMRPORT_SL_UNSUPPORTED);
+				return OMRPORT_SL_UNSUPPORTED;
+			}
+			openName = mangledName;
 		}
-		if (pathLength >= MAX_STRING_LENGTH) {
-			Trc_PRT_sl_open_shared_library_Exit2(OMRPORT_SL_UNSUPPORTED);
-			return OMRPORT_SL_UNSUPPORTED;
-		}
-		openName = mangledName;
 	}
 
 	Trc_PRT_sl_open_shared_library_Event1(openName);
